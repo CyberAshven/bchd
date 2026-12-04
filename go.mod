@@ -61,4 +61,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 )
 
-replace github.com/gcash/bchutil => github.com/CyberAshven/bchutil v0.0.0-20261126050125-9d71f2308d13
+
+replace github.com/gcash/bchutil => github.com/CyberAshven/bchutil v0.0.0-20261126051837-bcad7d10b2c3
