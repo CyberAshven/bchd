@@ -360,6 +360,13 @@ type server struct {
 	mempoolFilterChanges uint64
 	mempoolFilterMtx     sync.Mutex
 
+	// scriptLeaves keeps the leaves of the block last asked about, so a
+	// peer that settles a disagreement over that block's script filter
+	// does not make every proof read the block and its spend journal
+	// again. A request for another block builds without waiting on the
+	// one already in flight.
+	scriptLeaves *scriptLeavesCache
+
 	// agentBlacklist is a list of blacklisted substrings by which to filter
 	// user agents.
 	agentBlacklist []string
@@ -1710,6 +1717,209 @@ func (s *server) filterIndexFor(filterType wire.FilterType) filterIndex {
 		}
 	}
 	return nil
+}
+
+// scriptFilterLeaves rebuilds the leaves of the entry tree of a main chain
+// block's script filter, from the block and its spend journal, as the script
+// filter index did to build the root in front of the filter, or returns those
+// of the block last asked about. The leaves are not stored, since they would
+// take about half as much space as the blocks. built reports whether this
+// call read the block and built them, which it does even when that fails
+// partway.
+func (s *server) scriptFilterLeaves(blockHash *chainhash.Hash) (entry *scriptLeavesOfBlock,
+	built bool, err error) {
+
+	// A block can leave the main chain while its leaves are kept, so this
+	// is checked on every call, before the cache. The build itself runs
+	// inside get, which does not hold its lock across the block read.
+	if !s.chain.MainChainHasBlock(blockHash) {
+		return nil, false, fmt.Errorf("block %v is not in the main chain", blockHash)
+	}
+	entry, err = s.scriptLeaves.get(blockHash, func() (*scriptLeavesOfBlock, error) {
+		built = true
+		block, err := s.chain.BlockByHash(blockHash)
+		if err != nil {
+			return nil, err
+		}
+		stxos, err := s.chain.FetchSpendJournal(block)
+		if err != nil {
+			return nil, err
+		}
+		prevOutScripts := make([][]byte, len(stxos))
+		for i := range stxos {
+			prevOutScripts[i] = stxos[i].PkScript
+		}
+		leaves, err := builder.ScriptLeaves(block.MsgBlock(), prevOutScripts)
+		if err != nil {
+			return nil, err
+		}
+		return newScriptLeavesOfBlock(block, stxos, leaves), nil
+	})
+	if err != nil {
+		return nil, built, err
+	}
+	return entry, built, nil
+}
+
+// cfTreeBanScore is added to the ban score of a peer for a getcfrange or a
+// getcfproof message that makes bchd read a block and its spend journal and
+// build the block's leaves, because the block isn't the one last asked
+// about, so a peer that makes it rebuild trees without end is banned.  A
+// request answered from the leaves kept for the last block adds nothing: it
+// reads a few hashes for each level of the tree, and a getcfproof for a spent
+// output reads that output's block too, as a getdata for one block does,
+// which adds nothing either.  A peer that settles a disagreement or fetches
+// a block's leaves by prefix asks about one block, as many times as it needs.
+const cfTreeBanScore = 1
+
+// OnGetCFRange is invoked when a peer receives a getcfrange bitcoin message.
+// It answers with the leaves of the block's script filter entry tree whose
+// keys start with the prefix, the leaves next to them, and the hashes that
+// rebuild the tree's root, so the peer can check that a tree whose leaves are
+// in order has no other leaf with the prefix.
+func (sp *serverPeer) OnGetCFRange(_ *peer.Peer, msg *wire.MsgGetCFRange) {
+	// Only script filters have an entry tree. A peer can send this
+	// regardless of the services we advertise.
+	if msg.FilterType != wire.GCSFilterScripts || sp.server.scriptFilterIndex == nil {
+		peerLog.Debugf("Ignoring getcfrange from %s: no entry tree for "+
+			"filter type %v", sp, msg.FilterType)
+		return
+	}
+	if !sp.server.syncManager.IsCurrent() {
+		return
+	}
+
+	entry, built, err := sp.server.scriptFilterLeaves(&msg.BlockHash)
+	if built {
+		// A decaying ban score increase is applied to prevent flooding.
+		sp.addBanScore(0, cfTreeBanScore, "getcfrange")
+	}
+	if err != nil {
+		peerLog.Debugf("Ignoring getcfrange from %s: %v", sp, err)
+		return
+	}
+	r, err := entry.tree.Range(&msg.Prefix, msg.PrefixBits)
+	if err != nil {
+		peerLog.Debugf("Ignoring getcfrange from %s: %v", sp, err)
+		return
+	}
+
+	reply := &wire.MsgCFRange{
+		FilterType: msg.FilterType,
+		BlockHash:  msg.BlockHash,
+		LeafCount:  r.Count,
+		FirstIndex: r.First,
+		Leaves:     make([]wire.CFLeaf, 0, len(r.Run)),
+		Hashes:     r.Hashes,
+	}
+	for i := range r.Run {
+		reply.Leaves = append(reply.Leaves, wire.CFLeaf(r.Run[i].Bytes()))
+	}
+	if r.Before != nil {
+		before := wire.CFLeaf(r.Before.Bytes())
+		reply.Before = &before
+	}
+	if r.After != nil {
+		after := wire.CFLeaf(r.After.Bytes())
+		reply.After = &after
+	}
+
+	// A range too large for one message is not answered. The peer asks
+	// again with a longer prefix, which splits it.
+	if uint64(reply.SerializeSize()) > uint64(reply.MaxPayloadLength(sp.ProtocolVersion())) {
+		peerLog.Debugf("Ignoring getcfrange from %s: %d leaves with the "+
+			"prefix do not fit a message", sp, len(r.Run))
+		return
+	}
+	sp.QueueMessage(reply, nil)
+}
+
+// OnGetCFProof is invoked when a peer receives a getcfproof bitcoin message.
+// It answers with one leaf of the block's script filter entry tree, its
+// branch, and the transaction it names with that transaction's Merkle branch.
+// For a leaf of a spent output, it adds the transaction of that output, with
+// its block and Merkle branch, so the peer can check the leaf's key against
+// block headers it has.
+func (sp *serverPeer) OnGetCFProof(_ *peer.Peer, msg *wire.MsgGetCFProof) {
+	if msg.FilterType != wire.GCSFilterScripts || sp.server.scriptFilterIndex == nil {
+		peerLog.Debugf("Ignoring getcfproof from %s: no entry tree for "+
+			"filter type %v", sp, msg.FilterType)
+		return
+	}
+	if !sp.server.syncManager.IsCurrent() {
+		return
+	}
+
+	entry, built, err := sp.server.scriptFilterLeaves(&msg.BlockHash)
+	if built {
+		// A decaying ban score increase is applied to prevent flooding.
+		sp.addBanScore(0, cfTreeBanScore, "getcfproof")
+	}
+	if err != nil {
+		peerLog.Debugf("Ignoring getcfproof from %s: %v", sp, err)
+		return
+	}
+	block, stxos, leaves := entry.block, entry.stxos, entry.tree.Leaves()
+	if msg.LeafIndex >= uint32(len(leaves)) {
+		peerLog.Debugf("Ignoring getcfproof from %s: leaf %d of %d",
+			sp, msg.LeafIndex, len(leaves))
+		return
+	}
+	leaf := &leaves[msg.LeafIndex]
+	leafBranch, err := entry.tree.RangeHashes(int(msg.LeafIndex), int(msg.LeafIndex)+1)
+	if err != nil {
+		peerLog.Errorf("Error building cfproof for %v: %v", msg.BlockHash, err)
+		return
+	}
+	txs := block.Transactions()
+	reply := &wire.MsgCFProof{
+		FilterType: msg.FilterType,
+		BlockHash:  msg.BlockHash,
+		LeafCount:  uint32(len(leaves)),
+		LeafIndex:  msg.LeafIndex,
+		Leaf:       wire.CFLeaf(leaf.Bytes()),
+		LeafBranch: leafBranch,
+		Tx:         txs[leaf.TxIndex].MsgTx(),
+		TxBranch:   entry.txBranch(int(leaf.TxIndex)),
+	}
+
+	if reply.Leaf.Spent() {
+		// The spend journal lists the outputs the block's inputs spend,
+		// in order, the coinbase left out.
+		if leaf.TxIndex == 0 {
+			peerLog.Errorf("Spent output leaf in the coinbase of %v", msg.BlockHash)
+			return
+		}
+		spent := int(leaf.Index)
+		for _, tx := range txs[1:leaf.TxIndex] {
+			spent += len(tx.MsgTx().TxIn)
+		}
+		prevOut := &txs[leaf.TxIndex].MsgTx().TxIn[leaf.Index].PreviousOutPoint
+		prevBlock, err := sp.server.chain.BlockByHeight(stxos[spent].Height)
+		if err != nil {
+			peerLog.Errorf("Error reading the block of %v: %v", prevOut, err)
+			return
+		}
+		prevTxs := prevBlock.Transactions()
+		found := false
+		for i, tx := range prevTxs {
+			if tx.Hash().IsEqual(&prevOut.Hash) {
+				reply.PrevBlockHash = *prevBlock.Hash()
+				reply.PrevTxIndex = uint32(i)
+				reply.PrevTx = tx.MsgTx()
+				reply.PrevTxBranch = blockchain.MerkleBranch(
+					blockchain.BuildMerkleTreeStore(prevTxs), i)
+				found = true
+				break
+			}
+		}
+		if !found {
+			peerLog.Errorf("No transaction %v in block %v at height %d",
+				prevOut.Hash, prevBlock.Hash(), stxos[spent].Height)
+			return
+		}
+	}
+	sp.QueueMessage(reply, nil)
 }
 
 // OnGetCFilters is invoked when a peer receives a getcfilters bitcoin message.
@@ -3453,6 +3663,8 @@ func newPeerConfig(sp *serverPeer) *peer.Config {
 			OnGetCFHeaders: sp.OnGetCFHeaders,
 			OnGetCFCheckpt: sp.OnGetCFCheckpt,
 			OnGetCFMempool: sp.OnGetCFMemPool,
+			OnGetCFRange:   sp.OnGetCFRange,
+			OnGetCFProof:   sp.OnGetCFProof,
 			OnFeeFilter:    sp.OnFeeFilter,
 			OnFilterAdd:    sp.OnFilterAdd,
 			OnFilterClear:  sp.OnFilterClear,
@@ -4354,6 +4566,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string, db database
 		cfCheckptCaches:      make(map[wire.FilterType][]cfHeaderKV),
 		agentBlacklist:       agentBlacklist,
 		agentWhitelist:       agentWhitelist,
+		scriptLeaves:         newScriptLeavesCache(scriptLeavesKept),
 		inboundHosts:         make(map[string]int),
 		bans:                 loadBanList(filepath.Join(cfg.DataDir, banListFilename), time.Now()),
 	}
