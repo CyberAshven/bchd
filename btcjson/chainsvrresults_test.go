@@ -268,6 +268,19 @@ func TestChainSvrCustomResults(t *testing.T) {
 				`"total_out":149.99996,"total_size":197,"totalfee":0.00004,` +
 				`"txs":3,"utxo_increase":1,"utxo_size_inc":75}`,
 		},
+		{
+			name: "getindexinfo",
+			result: map[string]btcjson.GetIndexInfoResult{
+				"txindex":   {Synced: true, BestBlockHeight: 812345},
+				"bcmrindex": {Synced: false, BestBlockHeight: 0},
+			},
+			expected: `{"bcmrindex":{"synced":false,"best_block_height":0},"txindex":{"synced":true,"best_block_height":812345}}`,
+		},
+		{
+			name:     "getindexinfo without indexes",
+			result:   map[string]btcjson.GetIndexInfoResult{},
+			expected: `{}`,
+		},
 	}
 
 	t.Logf("Running %d tests", len(tests))
