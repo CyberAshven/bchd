@@ -16,10 +16,10 @@ import (
 func makeParams(rt reflect.Type, rv reflect.Value) []interface{} {
 	numFields := rt.NumField()
 	params := make([]interface{}, 0, numFields)
-	for i := 0; i < numFields; i++ {
+	for i := range numFields {
 		rtf := rt.Field(i)
 		rvf := rv.Field(i)
-		if rtf.Type.Kind() == reflect.Ptr {
+		if rtf.Type.Kind() == reflect.Pointer {
 			if rvf.IsNil() {
 				break
 			}
@@ -128,7 +128,7 @@ func UnmarshalCmd(r *Request) (interface{}, error) {
 
 	// Loop through each of the struct fields and unmarshal the associated
 	// parameter into them.
-	for i := 0; i < numParams; i++ {
+	for i := range numParams {
 		rvf := rv.Field(i)
 		// Unmarshal the parameter into the struct field.
 		concreteVal := rvf.Addr().Interface()
@@ -174,6 +174,35 @@ func isNumeric(kind reflect.Kind) bool {
 	return false
 }
 
+var shvBlockSelectorType = reflect.TypeOf(SHVBlockSelector(""))
+
+// isIntegerKind returns whether kind is a signed or unsigned integer.
+func isIntegerKind(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32,
+		reflect.Uint64:
+		return true
+	}
+	return false
+}
+
+// formatSHVSelectorString converts a CLI or caller string to raw JSON for an
+// SHVBlockSelector: canonical decimal integers stay numeric, and everything
+// else is marshalled as a JSON string.
+func formatSHVSelectorString(s string) string {
+	if s == "0" || (len(s) > 0 && s[0] != '0' && s[0] != '+') {
+		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return s
+		}
+		if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return s
+		}
+	}
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}
+
 // typesMaybeCompatible returns whether the source type can possibly be
 // assigned to the destination type.  This is intended as a relatively quick
 // check to weed out obviously invalid conversions.
@@ -186,6 +215,9 @@ func typesMaybeCompatible(dest reflect.Type, src reflect.Type) bool {
 	// When both types are numeric, they are potentially compatible.
 	srcKind := src.Kind()
 	destKind := dest.Kind()
+	if dest == shvBlockSelectorType && isIntegerKind(srcKind) {
+		return true
+	}
 	if isNumeric(destKind) && isNumeric(srcKind) {
 		return true
 	}
@@ -227,7 +259,7 @@ func typesMaybeCompatible(dest reflect.Type, src reflect.Type) bool {
 // pointers along with how many indirections were necessary.
 func baseType(arg reflect.Type) (reflect.Type, int) {
 	var numIndirects int
-	for arg.Kind() == reflect.Ptr {
+	for arg.Kind() == reflect.Pointer {
 		arg = arg.Elem()
 		numIndirects++
 	}
@@ -254,7 +286,7 @@ func assignField(paramNum int, fieldName string, dest reflect.Value, src reflect
 	// pointers that can be indirected to be the same without needing to
 	// create pointers for the destination field.
 	if destBaseType == srcBaseType && srcIndirects >= destIndirects {
-		for i := 0; i < srcIndirects-destIndirects; i++ {
+		for range srcIndirects - destIndirects {
 			src = src.Elem()
 		}
 		dest.Set(src)
@@ -268,7 +300,7 @@ func assignField(paramNum int, fieldName string, dest reflect.Value, src reflect
 	destIndirectsRemaining := destIndirects
 	if destIndirects > srcIndirects {
 		indirectDiff := destIndirects - srcIndirects
-		for i := 0; i < indirectDiff; i++ {
+		for range indirectDiff {
 			dest.Set(reflect.New(dest.Type().Elem()))
 			dest = dest.Elem()
 			destIndirectsRemaining--
@@ -283,13 +315,13 @@ func assignField(paramNum int, fieldName string, dest reflect.Value, src reflect
 	// Make any remaining pointers needed to get to the base dest type since
 	// the above direct assign was not possible and conversions are done
 	// against the base types.
-	for i := 0; i < destIndirectsRemaining; i++ {
+	for range destIndirectsRemaining {
 		dest.Set(reflect.New(dest.Type().Elem()))
 		dest = dest.Elem()
 	}
 
 	// Indirect through to the base source value.
-	for src.Kind() == reflect.Ptr {
+	for src.Kind() == reflect.Pointer {
 		src = src.Elem()
 	}
 
@@ -361,6 +393,10 @@ func assignField(paramNum int, fieldName string, dest reflect.Value, src reflect
 			dest.SetUint(uint64(srcInt))
 
 		default:
+			if dest.Type() == shvBlockSelectorType {
+				dest.SetString(strconv.FormatInt(src.Int(), 10))
+				return nil
+			}
 			str := fmt.Sprintf("parameter #%d '%s' must be type "+
 				"%v (got %v)", paramNum, fieldName, destBaseType,
 				srcBaseType)
@@ -405,6 +441,10 @@ func assignField(paramNum int, fieldName string, dest reflect.Value, src reflect
 			dest.SetUint(srcUint)
 
 		default:
+			if dest.Type() == shvBlockSelectorType {
+				dest.SetString(strconv.FormatUint(src.Uint(), 10))
+				return nil
+			}
 			str := fmt.Sprintf("parameter #%d '%s' must be type "+
 				"%v (got %v)", paramNum, fieldName, destBaseType,
 				srcBaseType)
@@ -511,7 +551,11 @@ func assignField(paramNum int, fieldName string, dest reflect.Value, src reflect
 
 		// String -> string (typecast).
 		case reflect.String:
-			dest.SetString(src.String())
+			if dest.Type() == shvBlockSelectorType {
+				dest.SetString(formatSHVSelectorString(src.String()))
+			} else {
+				dest.SetString(src.String())
+			}
 
 		// String -> arrays, slices, structs, and maps via
 		// json.Unmarshal.
@@ -584,7 +628,7 @@ func NewCmd(method string, args ...interface{}) (interface{}, error) {
 
 	// Loop through each of the struct fields and assign the associated
 	// parameter into them after checking its type validity.
-	for i := 0; i < numParams; i++ {
+	for i := range numParams {
 		// Attempt to assign each of the arguments to the according
 		// struct field.
 		rvf := rv.Field(i)
