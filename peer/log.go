@@ -99,6 +99,8 @@ func invSummary(invList []*wire.InvVect) string {
 			return fmt.Sprintf("filteredblock %s", iv.Hash)
 		case wire.InvTypeTx:
 			return fmt.Sprintf("tx %s", iv.Hash)
+		case wire.InvTypeDSProof:
+			return fmt.Sprintf("dsproof %s", iv.Hash)
 		}
 
 		return fmt.Sprintf("unknown (%d) %s", uint32(iv.Type), iv.Hash)
@@ -159,6 +161,9 @@ func messageSummary(msg wire.Message) string {
 	case *wire.MsgAddr:
 		return fmt.Sprintf("%d addr", len(msg.AddrList))
 
+	case *wire.MsgAddrV2:
+		return fmt.Sprintf("%d addr", len(msg.AddrList))
+
 	case *wire.MsgPing:
 		// No summary - perhaps add nonce.
 
@@ -207,6 +212,12 @@ func messageSummary(msg wire.Message) string {
 	case *wire.MsgGetCFMempool:
 		// No summary.
 
+	case *wire.MsgGetSHV:
+		return fmt.Sprintf("%d requests", len(msg.Requests))
+
+	case *wire.MsgSHV:
+		return fmt.Sprintf("%d responses", len(msg.Responses))
+
 	case *wire.MsgSendCmpct:
 		return fmt.Sprintf("announce=%v", msg.Announce)
 
@@ -220,6 +231,9 @@ func messageSummary(msg wire.Message) string {
 
 	case *wire.MsgBlockTxns:
 		return fmt.Sprintf("txs %d", len(msg.Txs))
+
+	case *wire.MsgDSProof:
+		return fmt.Sprintf("hash %v, outpoint %v", msg.ProofHash(), msg.PrevOut)
 
 	case *wire.MsgReject:
 		// Ensure the variable length strings don't contain any

@@ -8,10 +8,14 @@
 package btcjson
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
+	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/wire"
 )
 
@@ -47,26 +51,138 @@ func NewAddNodeCmd(addr string, subCmd AddNodeSubCmd) *AddNodeCmd {
 	}
 }
 
-// TransactionInput represents the inputs to a transaction.  Specifically a
-// transaction hash and output number pair.
-type TransactionInput struct {
-	Txid string `json:"txid"`
-	Vout uint32 `json:"vout"`
+// SetBanSubCmd defines the type used in the setban JSON-RPC command for the
+// command field.
+type SetBanSubCmd string
+
+const (
+	// SBAdd indicates the specified host or subnet should be banned.
+	SBAdd SetBanSubCmd = "add"
+
+	// SBRemove indicates the ban of the specified host or subnet should be
+	// lifted.
+	SBRemove SetBanSubCmd = "remove"
+)
+
+// SetBanCmd defines the setban JSON-RPC command.
+type SetBanCmd struct {
+	Subnet   string
+	Command  SetBanSubCmd `jsonrpcusage:"\"add|remove\""`
+	BanTime  *int64       `jsonrpcdefault:"0"`
+	Absolute *bool        `jsonrpcdefault:"false"`
 }
 
+// NewSetBanCmd returns a new instance which can be used to issue a setban
+// JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewSetBanCmd(subnet string, command SetBanSubCmd, banTime *int64, absolute *bool) *SetBanCmd {
+	// The parameters end at the first nil, so a later one needs this one.
+	if banTime == nil && absolute != nil {
+		banTime = Int64(0)
+	}
+	return &SetBanCmd{
+		Subnet:   subnet,
+		Command:  command,
+		BanTime:  banTime,
+		Absolute: absolute,
+	}
+}
+
+// ListBannedCmd defines the listbanned JSON-RPC command.
+type ListBannedCmd struct{}
+
+// NewListBannedCmd returns a new instance which can be used to issue a
+// listbanned JSON-RPC command.
+func NewListBannedCmd() *ListBannedCmd {
+	return &ListBannedCmd{}
+}
+
+// ClearBannedCmd defines the clearbanned JSON-RPC command.
+type ClearBannedCmd struct {
+	Manual    *bool `jsonrpcdefault:"true"`
+	Automatic *bool `jsonrpcdefault:"true"`
+}
+
+// NewClearBannedCmd returns a new instance which can be used to issue a
+// clearbanned JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewClearBannedCmd(manual, automatic *bool) *ClearBannedCmd {
+	// The parameters end at the first nil, so a later one needs this one.
+	if manual == nil && automatic != nil {
+		manual = Bool(true)
+	}
+	return &ClearBannedCmd{
+		Manual:    manual,
+		Automatic: automatic,
+	}
+}
+
+// TransactionInput represents the inputs to a transaction.  Specifically a
+// transaction hash and output number pair, and, for createrawtransaction,
+// optionally the sequence number of the input.
+type TransactionInput struct {
+	Txid     string  `json:"txid"`
+	Vout     uint32  `json:"vout"`
+	Sequence *uint32 `json:"sequence,omitempty"`
+}
+
+// TransactionOutputCashToken is an entry of createrawtransaction's cashtokens
+// param.  It is marshalled with the names the server documents, without the
+// capability and the commitment when they are empty, as for no NFT.  Names
+// are matched without regard to case when it is unmarshalled, so entries with
+// Go's field names, as earlier clients sent them, still decode.
 type TransactionOutputCashToken struct {
-	Address    string
-	Category   string // hex
-	Amount     uint64
-	Capability string // none, mutable or minting
-	Commitment string // hex
+	Address    string `json:"address"`
+	Category   string `json:"category"` // hex
+	Amount     uint64 `json:"amount"`
+	Capability string `json:"capability,omitempty"` // none, mutable or minting
+	Commitment string `json:"commitment,omitempty"` // hex
+}
+
+// UnmarshalJSON reads the token amount from a JSON integer or a string of
+// decimal digits, as Bitcoin Cash Node does, so clients that can't hold an
+// integer above 2^53 in a JSON number can still pass any amount exactly.
+func (t *TransactionOutputCashToken) UnmarshalJSON(b []byte) error {
+	// The raw amount has the amount field's name, so it takes the place of
+	// the uint64 field, which would refuse a string.
+	type tokenOutput TransactionOutputCashToken
+	aux := struct {
+		*tokenOutput
+		Amount json.RawMessage `json:"amount"`
+	}{tokenOutput: (*tokenOutput)(t)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+
+	amount := string(aux.Amount)
+	if amount == "" || amount == "null" {
+		return nil
+	}
+	if amount[0] == '"' {
+		if err := json.Unmarshal(aux.Amount, &amount); err != nil {
+			return err
+		}
+	}
+	value, err := strconv.ParseUint(amount, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid token amount %s", aux.Amount)
+	}
+	t.Amount = value
+	return nil
 }
 
 // CreateRawTransactionCmd defines the createrawtransaction JSON-RPC command.
+// The server also takes BCHN's form, with the outputs as an array of objects
+// of one member each and the locktime as the third and last param, which
+// the command cannot hold; its usage gives both forms as alternatives.
 type CreateRawTransactionCmd struct {
 	Inputs     []TransactionInput
-	Amounts    map[string]float64 `jsonrpcusage:"{\"address\":amount,...}"` // In BTC
-	CashTokens *[]TransactionOutputCashToken
+	Amounts    map[string]float64            `jsonrpcusage:"{\"address\":amount,...}|[{\"address\":amount},{\"data\":\"hex\"},...]"` // In BTC
+	CashTokens *[]TransactionOutputCashToken `jsonrpcusage:"[{\"address\":\"value\",\"category\":\"value\",\"amount\":n,\"capability\":\"value\",\"commitment\":\"value\"},...]|locktime"`
 	LockTime   *int64
 }
 
@@ -138,6 +254,66 @@ func NewGetAddedNodeInfoCmd(dns bool, node *string) *GetAddedNodeInfoCmd {
 	}
 }
 
+// FinalizeBlockCmd defines the finalizeblock JSON-RPC command.
+type FinalizeBlockCmd struct {
+	BlockHash string
+}
+
+// NewFinalizeBlockCmd returns a new instance which can be used to issue a
+// finalizeblock JSON-RPC command.
+func NewFinalizeBlockCmd(blockHash string) *FinalizeBlockCmd {
+	return &FinalizeBlockCmd{
+		BlockHash: blockHash,
+	}
+}
+
+// ListBcmrIdentitiesCmd defines the listbcmridentities JSON-RPC command.
+type ListBcmrIdentitiesCmd struct {
+	After *string
+	Limit *int
+}
+
+// NewListBcmrIdentitiesCmd returns a new instance which can be used to issue a
+// listbcmridentities JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewListBcmrIdentitiesCmd(after *string, limit *int) *ListBcmrIdentitiesCmd {
+	// The parameters end at the first nil, so limit needs after, which
+	// means the start when it is empty.
+	if after == nil && limit != nil {
+		after = String("")
+	}
+	return &ListBcmrIdentitiesCmd{
+		After: after,
+		Limit: limit,
+	}
+}
+
+// GetBcmrIdentityCmd defines the getbcmridentity JSON-RPC command.
+type GetBcmrIdentityCmd struct {
+	Authbase         string
+	IncludeAuthchain *bool `jsonrpcdefault:"false"`
+	After            *string
+	Limit            *int
+}
+
+// NewGetBcmrIdentityCmd returns a new instance which can be used to issue a
+// getbcmridentity JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewGetBcmrIdentityCmd(authbase string, includeAuthchain *bool, after *string,
+	limit *int) *GetBcmrIdentityCmd {
+
+	return &GetBcmrIdentityCmd{
+		Authbase:         authbase,
+		IncludeAuthchain: includeAuthchain,
+		After:            after,
+		Limit:            limit,
+	}
+}
+
 // GetBestBlockHashCmd defines the getbestblockhash JSON-RPC command.
 type GetBestBlockHashCmd struct{}
 
@@ -145,6 +321,15 @@ type GetBestBlockHashCmd struct{}
 // getbestblockhash JSON-RPC command.
 func NewGetBestBlockHashCmd() *GetBestBlockHashCmd {
 	return &GetBestBlockHashCmd{}
+}
+
+// GetFinalizedBlockHashCmd defines the getfinalizedblockhash JSON-RPC command.
+type GetFinalizedBlockHashCmd struct{}
+
+// NewGetFinalizedBlockHashCmd returns a new instance which can be used to
+// issue a getfinalizedblockhash JSON-RPC command.
+func NewGetFinalizedBlockHashCmd() *GetFinalizedBlockHashCmd {
+	return &GetFinalizedBlockHashCmd{}
 }
 
 // VerbosityLevel is a type that can unmarshal a bool or an int into an int field!
@@ -161,7 +346,13 @@ func (v *VerbosityLevel) UnmarshalJSON(dat []byte) error {
 	case "2":
 		*v = 2
 	default:
-		return errors.New("invalid VerbosityLevel value")
+		// Accept any level above 2.  The getblock command treats all
+		// of them as level 3.
+		level, err := strconv.ParseInt(string(dat), 10, 32)
+		if err != nil || level < 3 {
+			return errors.New("invalid VerbosityLevel value")
+		}
+		*v = VerbosityLevel(level)
 	}
 	return nil
 }
@@ -171,14 +362,20 @@ func (v *VerbosityLevel) UnmarshalJSON(dat []byte) error {
 type VerboseLevel int
 
 // UnmarshalJSON allows the VerbosityLevel to unmarshal either bool or int.
+// Any integer is accepted, as in BCHN, so that each command can refuse the
+// levels it does not take with its own error.
 func (v *VerboseLevel) UnmarshalJSON(dat []byte) error {
 	switch string(dat) {
-	case "0", "false":
+	case "false":
 		*v = 0
-	case "1", "true":
+	case "true":
 		*v = 1
 	default:
-		return errors.New("invalid VerboseLevel value")
+		level, err := strconv.ParseInt(string(dat), 10, 32)
+		if err != nil {
+			return errors.New("invalid VerboseLevel value")
+		}
+		*v = VerboseLevel(level)
 	}
 	return nil
 }
@@ -244,6 +441,61 @@ func NewGetBlockHeaderCmd(hash string, verbose *bool) *GetBlockHeaderCmd {
 	return &GetBlockHeaderCmd{
 		Hash:    hash,
 		Verbose: verbose,
+	}
+}
+
+// HashOrHeight is a block hash, which is a JSON string, or a block height,
+// which is a JSON number, as the getblockstats command takes.  Value holds a
+// string or an int.
+type HashOrHeight struct {
+	Value interface{}
+}
+
+// MarshalJSON marshals the hash or height as a JSON string or number.
+func (h HashOrHeight) MarshalJSON() ([]byte, error) {
+	return json.Marshal(h.Value)
+}
+
+// UnmarshalJSON unmarshals a JSON string as a hash and a JSON number, which
+// must be an integer, as a height.
+func (h *HashOrHeight) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var value interface{}
+	if err := dec.Decode(&value); err != nil {
+		return err
+	}
+	switch value := value.(type) {
+	case string:
+		h.Value = value
+	case json.Number:
+		height, err := strconv.ParseInt(value.String(), 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid block height %s", value)
+		}
+		h.Value = int(height)
+	default:
+		return errors.New("expected a block hash or height")
+	}
+	return nil
+}
+
+// GetBlockStatsCmd defines the getblockstats JSON-RPC command.
+type GetBlockStatsCmd struct {
+	HashOrHeight HashOrHeight `jsonrpcusage:"hash_or_height"`
+	Stats        *[]string
+}
+
+// NewGetBlockStatsCmd returns a new instance which can be used to issue a
+// getblockstats JSON-RPC command.  The hash or height holds a block hash as a
+// string or a block height as an int.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewGetBlockStatsCmd(hashOrHeight HashOrHeight, stats *[]string) *GetBlockStatsCmd {
+	return &GetBlockStatsCmd{
+		HashOrHeight: hashOrHeight,
+		Stats:        stats,
 	}
 }
 
@@ -384,6 +636,147 @@ func NewGetConnectionCountCmd() *GetConnectionCountCmd {
 	return &GetConnectionCountCmd{}
 }
 
+// DSProofVerbosity is the verbosity of the double spend proof commands.  It
+// unmarshals from a number, or from a bool where false is 0 and true is 2.
+type DSProofVerbosity int
+
+// UnmarshalJSON allows the DSProofVerbosity to unmarshal either bool or int.
+func (v *DSProofVerbosity) UnmarshalJSON(dat []byte) error {
+	switch string(dat) {
+	case "false":
+		*v = 0
+	case "true":
+		*v = 2
+	default:
+		level, err := strconv.ParseInt(string(dat), 10, 32)
+		if err != nil {
+			return errors.New("invalid DSProofVerbosity value")
+		}
+		*v = DSProofVerbosity(level)
+	}
+	return nil
+}
+
+// DSProofQuery is the first parameter of the getdsproof command: a proof id
+// or transaction id, or an outpoint object with "txid" and "vout" keys,
+// which is kept as its JSON text.
+type DSProofQuery string
+
+// DSProofQueryOutPoint is the outpoint form of a DSProofQuery.
+type DSProofQueryOutPoint struct {
+	TxID string `json:"txid"`
+	Vout int64  `json:"vout"`
+}
+
+// IsOutPoint returns whether the query is an outpoint object.
+func (q DSProofQuery) IsOutPoint() bool {
+	return strings.HasPrefix(strings.TrimSpace(string(q)), "{")
+}
+
+// OutPoint parses the outpoint form of the query.
+func (q DSProofQuery) OutPoint() (*DSProofQueryOutPoint, error) {
+	var op struct {
+		TxID *string      `json:"txid"`
+		Vout *json.Number `json:"vout"`
+	}
+	if err := json.Unmarshal([]byte(q), &op); err != nil {
+		return nil, err
+	}
+	if op.TxID == nil {
+		return nil, errors.New("missing txid in outpoint")
+	}
+	if op.Vout == nil {
+		return nil, errors.New("missing vout in outpoint")
+	}
+	vout, err := op.Vout.Int64()
+	if err != nil {
+		return nil, errors.New("vout must be an integer")
+	}
+	return &DSProofQueryOutPoint{TxID: *op.TxID, Vout: vout}, nil
+}
+
+// MarshalJSON marshals the query as a string or an outpoint object.
+func (q DSProofQuery) MarshalJSON() ([]byte, error) {
+	if q.IsOutPoint() {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, []byte(q)); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	return json.Marshal(string(q))
+}
+
+// UnmarshalJSON unmarshals a string or an outpoint object.
+func (q *DSProofQuery) UnmarshalJSON(dat []byte) error {
+	trimmed := bytes.TrimSpace(dat)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err != nil {
+			return err
+		}
+		*q = DSProofQuery(buf.String())
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err != nil {
+		return errors.New("expected a dspid, a txid or an outpoint object")
+	}
+	*q = DSProofQuery(str)
+	return nil
+}
+
+// DSProofVerbosityPtr returns a pointer to a DSProofVerbosity.
+func DSProofVerbosityPtr(v int) *DSProofVerbosity {
+	d := DSProofVerbosity(v)
+	return &d
+}
+
+// GetDSProofCmd defines the getdsproof JSON-RPC command.
+type GetDSProofCmd struct {
+	Query     DSProofQuery
+	Verbosity *DSProofVerbosity `jsonrpcdefault:"2"`
+	Recursive *bool             `jsonrpcdefault:"true"`
+}
+
+// NewGetDSProofCmd returns a new instance which can be used to issue a
+// getdsproof JSON-RPC command.
+func NewGetDSProofCmd(query DSProofQuery, verbosity *DSProofVerbosity, recursive *bool) *GetDSProofCmd {
+	return &GetDSProofCmd{
+		Query:     query,
+		Verbosity: verbosity,
+		Recursive: recursive,
+	}
+}
+
+// GetDSProofListCmd defines the getdsprooflist JSON-RPC command.
+type GetDSProofListCmd struct {
+	Verbosity      *DSProofVerbosity `jsonrpcdefault:"0"`
+	IncludeOrphans *bool             `jsonrpcdefault:"false"`
+}
+
+// NewGetDSProofListCmd returns a new instance which can be used to issue a
+// getdsprooflist JSON-RPC command.
+func NewGetDSProofListCmd(verbosity *DSProofVerbosity, includeOrphans *bool) *GetDSProofListCmd {
+	return &GetDSProofListCmd{
+		Verbosity:      verbosity,
+		IncludeOrphans: includeOrphans,
+	}
+}
+
+// GetDSProofScoreCmd defines the getdsproofscore JSON-RPC command.
+type GetDSProofScoreCmd struct {
+	TxID string
+}
+
+// NewGetDSProofScoreCmd returns a new instance which can be used to issue a
+// getdsproofscore JSON-RPC command.
+func NewGetDSProofScoreCmd(txID string) *GetDSProofScoreCmd {
+	return &GetDSProofScoreCmd{
+		TxID: txID,
+	}
+}
+
 // GetDifficultyCmd defines the getdifficulty JSON-RPC command.
 type GetDifficultyCmd struct{}
 
@@ -409,6 +802,22 @@ type GetHashesPerSecCmd struct{}
 // gethashespersec JSON-RPC command.
 func NewGetHashesPerSecCmd() *GetHashesPerSecCmd {
 	return &GetHashesPerSecCmd{}
+}
+
+// GetIndexInfoCmd defines the getindexinfo JSON-RPC command.
+type GetIndexInfoCmd struct {
+	IndexName *string
+}
+
+// NewGetIndexInfoCmd returns a new instance which can be used to issue a
+// getindexinfo JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewGetIndexInfoCmd(indexName *string) *GetIndexInfoCmd {
+	return &GetIndexInfoCmd{
+		IndexName: indexName,
+	}
 }
 
 // GetInfoCmd defines the getinfo JSON-RPC command.
@@ -514,11 +923,16 @@ func NewGetRawMempoolCmd(verbose *bool) *GetRawMempoolCmd {
 
 // GetRawTransactionCmd defines the getrawtransaction JSON-RPC command.
 //
-// NOTE: This field is an int versus a bool to remain compatible with Bitcoin
-// Core even though it really should be a bool.
+// Verbose is the verbosity level of BCHN: 0 or false for the serialized
+// transaction, 1 or true for a JSON object, and 2 for the JSON object with the
+// outputs its inputs spend and its fee.  BlockHash, when not empty, is the only
+// block the transaction is looked for in.  Patterns asks for BCHN's byte code
+// patterns, which are not supported, so only false is accepted.
 type GetRawTransactionCmd struct {
-	Txid    string
-	Verbose *VerboseLevel `jsonrpcdefault:"0"`
+	Txid      string
+	Verbose   *VerboseLevel `jsonrpcdefault:"0"`
+	BlockHash *string
+	Patterns  *bool
 }
 
 // NewGetRawTransactionCmd returns a new instance which can be used to issue a
@@ -526,10 +940,115 @@ type GetRawTransactionCmd struct {
 //
 // The parameters which are pointers indicate they are optional.  Passing nil
 // for optional parameters will use the default value.
-func NewGetRawTransactionCmd(txHash string, verbose *VerboseLevel) *GetRawTransactionCmd {
+func NewGetRawTransactionCmd(txHash string, verbose *VerboseLevel, blockHash *string, patterns *bool) *GetRawTransactionCmd {
 	return &GetRawTransactionCmd{
-		Txid:    txHash,
-		Verbose: verbose,
+		Txid:      txHash,
+		Verbose:   verbose,
+		BlockHash: blockHash,
+		Patterns:  patterns,
+	}
+}
+
+// SHVBlockSelector is the third parameter of the getshv command: a
+// non-negative block height (JSON integer) or a 64-character hex block hash
+// (JSON string), kept as its JSON text so earlier parameters are checked first
+// and a numeric height is distinguished from a string such as "0".
+type SHVBlockSelector string
+
+// NewSHVBlockHeight returns an SHVBlockSelector for a block height.
+func NewSHVBlockHeight(height int64) SHVBlockSelector {
+	return SHVBlockSelector(strconv.FormatInt(height, 10))
+}
+
+// NewSHVBlockHash returns an SHVBlockSelector for a block hash string.
+func NewSHVBlockHash(hash string) SHVBlockSelector {
+	raw, _ := json.Marshal(hash)
+	return SHVBlockSelector(raw)
+}
+
+// MarshalJSON marshals the selector as its raw JSON number or string.
+func (s SHVBlockSelector) MarshalJSON() ([]byte, error) {
+	trimmed := strings.TrimSpace(string(s))
+	if trimmed == "" {
+		return []byte("null"), nil
+	}
+	if json.Valid([]byte(trimmed)) {
+		return []byte(trimmed), nil
+	}
+	return json.Marshal(string(s))
+}
+
+// UnmarshalJSON stores the raw JSON token for validation by the RPC handler.
+func (s *SHVBlockSelector) UnmarshalJSON(dat []byte) error {
+	*s = SHVBlockSelector(bytes.TrimSpace(dat))
+	return nil
+}
+
+// Parse decodes the selector into either a non-negative uint64 height
+// (byHash=false) or a 64-character hex block hash (byHash=true).  It returns
+// ok=false for any other JSON value, including negative integers, floats,
+// booleans, null and strings that are not 64 hex digits.
+func (s SHVBlockSelector) Parse() (height uint64, hash *chainhash.Hash, byHash, ok bool) {
+	raw := strings.TrimSpace(string(s))
+	if raw == "" {
+		return 0, nil, false, false
+	}
+	if raw[0] == '"' {
+		var str string
+		if err := json.Unmarshal([]byte(raw), &str); err != nil ||
+			len(str) != chainhash.MaxHashStringSize {
+
+			return 0, nil, true, false
+		}
+		h, err := chainhash.NewHashFromStr(str)
+		if err != nil {
+			return 0, nil, true, false
+		}
+		return 0, h, true, true
+	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, nil, false, false
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, nil, false, false
+		}
+	}
+	val, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, nil, false, false
+	}
+	return val, nil, false, true
+}
+
+// GetSHVCmd defines the getshv JSON-RPC command, which returns the proof of
+// CHIP-2026-02, Simplified Header Verification, that the main chain's block
+// selected by BlockHeightOrHash is in the commitment at CommitmentHeight.
+// Type is "root" for a proof to the commitment's root and "peak" for one to
+// the peak of the block's mountain.
+type GetSHVCmd struct {
+	Type              string
+	CommitmentHeight  int64
+	BlockHeightOrHash SHVBlockSelector `jsonrpcusage:"blockheightorhash"`
+}
+
+// NewGetSHVCmd returns a new instance which can be used to issue a getshv
+// JSON-RPC command by block height.
+func NewGetSHVCmd(proofType string, commitmentHeight, blockHeight int64) *GetSHVCmd {
+	return &GetSHVCmd{
+		Type:              proofType,
+		CommitmentHeight:  commitmentHeight,
+		BlockHeightOrHash: NewSHVBlockHeight(blockHeight),
+	}
+}
+
+// NewGetSHVByHashCmd returns a new instance which can be used to issue a
+// getshv JSON-RPC command by block hash.
+func NewGetSHVByHashCmd(proofType string, commitmentHeight int64, blockHash string) *GetSHVCmd {
+	return &GetSHVCmd{
+		Type:              proofType,
+		CommitmentHeight:  commitmentHeight,
+		BlockHeightOrHash: NewSHVBlockHash(blockHash),
 	}
 }
 
@@ -758,6 +1277,24 @@ func NewSubmitBlockCmd(hexBlock string, options *SubmitBlockOptions) *SubmitBloc
 	}
 }
 
+// TestMempoolAcceptCmd defines the testmempoolaccept JSON-RPC command.
+type TestMempoolAcceptCmd struct {
+	RawTxs        []string
+	AllowHighFees *bool `jsonrpcdefault:"false"`
+}
+
+// NewTestMempoolAcceptCmd returns a new instance which can be used to issue a
+// testmempoolaccept JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewTestMempoolAcceptCmd(rawTxs []string, allowHighFees *bool) *TestMempoolAcceptCmd {
+	return &TestMempoolAcceptCmd{
+		RawTxs:        rawTxs,
+		AllowHighFees: allowHighFees,
+	}
+}
+
 // UptimeCmd defines the uptime JSON-RPC command.
 type UptimeCmd struct{}
 
@@ -832,24 +1369,36 @@ func init() {
 	flags := UsageFlag(0)
 
 	MustRegisterCmd("addnode", (*AddNodeCmd)(nil), flags)
+	MustRegisterCmd("clearbanned", (*ClearBannedCmd)(nil), flags)
+	MustRegisterCmd("listbanned", (*ListBannedCmd)(nil), flags)
+	MustRegisterCmd("listbcmridentities", (*ListBcmrIdentitiesCmd)(nil), flags)
+	MustRegisterCmd("setban", (*SetBanCmd)(nil), flags)
 	MustRegisterCmd("createrawtransaction", (*CreateRawTransactionCmd)(nil), flags)
 	MustRegisterCmd("decoderawtransaction", (*DecodeRawTransactionCmd)(nil), flags)
 	MustRegisterCmd("decodescript", (*DecodeScriptCmd)(nil), flags)
+	MustRegisterCmd("finalizeblock", (*FinalizeBlockCmd)(nil), flags)
 	MustRegisterCmd("getaddednodeinfo", (*GetAddedNodeInfoCmd)(nil), flags)
+	MustRegisterCmd("getbcmridentity", (*GetBcmrIdentityCmd)(nil), flags)
 	MustRegisterCmd("getbestblockhash", (*GetBestBlockHashCmd)(nil), flags)
 	MustRegisterCmd("getblock", (*GetBlockCmd)(nil), flags)
 	MustRegisterCmd("getblockchaininfo", (*GetBlockChainInfoCmd)(nil), flags)
 	MustRegisterCmd("getblockcount", (*GetBlockCountCmd)(nil), flags)
 	MustRegisterCmd("getblockhash", (*GetBlockHashCmd)(nil), flags)
 	MustRegisterCmd("getblockheader", (*GetBlockHeaderCmd)(nil), flags)
+	MustRegisterCmd("getblockstats", (*GetBlockStatsCmd)(nil), flags)
 	MustRegisterCmd("getblocktemplate", (*GetBlockTemplateCmd)(nil), flags)
 	MustRegisterCmd("getcfilter", (*GetCFilterCmd)(nil), flags)
 	MustRegisterCmd("getcfilterheader", (*GetCFilterHeaderCmd)(nil), flags)
 	MustRegisterCmd("getchaintips", (*GetChainTipsCmd)(nil), flags)
 	MustRegisterCmd("getconnectioncount", (*GetConnectionCountCmd)(nil), flags)
 	MustRegisterCmd("getdifficulty", (*GetDifficultyCmd)(nil), flags)
+	MustRegisterCmd("getdsproof", (*GetDSProofCmd)(nil), flags)
+	MustRegisterCmd("getdsprooflist", (*GetDSProofListCmd)(nil), flags)
+	MustRegisterCmd("getdsproofscore", (*GetDSProofScoreCmd)(nil), flags)
+	MustRegisterCmd("getfinalizedblockhash", (*GetFinalizedBlockHashCmd)(nil), flags)
 	MustRegisterCmd("getgenerate", (*GetGenerateCmd)(nil), flags)
 	MustRegisterCmd("gethashespersec", (*GetHashesPerSecCmd)(nil), flags)
+	MustRegisterCmd("getindexinfo", (*GetIndexInfoCmd)(nil), flags)
 	MustRegisterCmd("getinfo", (*GetInfoCmd)(nil), flags)
 	MustRegisterCmd("getmempoolentry", (*GetMempoolEntryCmd)(nil), flags)
 	MustRegisterCmd("getmempoolinfo", (*GetMempoolInfoCmd)(nil), flags)
@@ -860,6 +1409,7 @@ func init() {
 	MustRegisterCmd("getpeerinfo", (*GetPeerInfoCmd)(nil), flags)
 	MustRegisterCmd("getrawmempool", (*GetRawMempoolCmd)(nil), flags)
 	MustRegisterCmd("getrawtransaction", (*GetRawTransactionCmd)(nil), flags)
+	MustRegisterCmd("getshv", (*GetSHVCmd)(nil), flags)
 	MustRegisterCmd("gettxout", (*GetTxOutCmd)(nil), flags)
 	MustRegisterCmd("gettxoutproof", (*GetTxOutProofCmd)(nil), flags)
 	MustRegisterCmd("gettxoutsetinfo", (*GetTxOutSetInfoCmd)(nil), flags)
@@ -874,6 +1424,7 @@ func init() {
 	MustRegisterCmd("setgenerate", (*SetGenerateCmd)(nil), flags)
 	MustRegisterCmd("stop", (*StopCmd)(nil), flags)
 	MustRegisterCmd("submitblock", (*SubmitBlockCmd)(nil), flags)
+	MustRegisterCmd("testmempoolaccept", (*TestMempoolAcceptCmd)(nil), flags)
 	MustRegisterCmd("uptime", (*UptimeCmd)(nil), flags)
 	MustRegisterCmd("validateaddress", (*ValidateAddressCmd)(nil), flags)
 	MustRegisterCmd("verifychain", (*VerifyChainCmd)(nil), flags)
